@@ -480,6 +480,7 @@ class MainActivity : ComponentActivity() {
                     sampleRate = 48000,
                     micType = micType,
                     wifiType = wifiType,
+                    wifiChannel = userConfig.wifiChannel,
                     callQuality = userConfig.callQuality.value,
                     mediaDelay = userConfig.mediaDelay.delayMs,
                     viewAreaData = viewAreaData,

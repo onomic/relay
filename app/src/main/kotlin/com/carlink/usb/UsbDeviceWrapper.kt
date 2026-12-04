@@ -51,10 +51,9 @@ private const val INITIAL_RESPONSE_TIMEOUT_MS = 15_000L
  * Known failure modes worth documenting up-front:
  * - Header desync (on parse error or oversized header) has no scan-for-magic resync;
  *   recovery requires reconnect. See the reading-loop body for details.
- * - Chunk-buffer over-read in the non-video payload path: if a single USB transaction
- *   delivers more than one message's worth of bytes, the tail (containing the next
- *   header) can be lost. Latent — CPC200 bulk transfers align one-msg-per-transaction
- *   in practice.
+ * - Non-video chunk-buffer over-reads (when a 512B-aligned payload rolls straight into
+ *   the next message's 16-byte header) are preserved by [UsbCarryOverReader] instead of
+ *   being discarded.
  * - close() ↔ in-flight bulkTransfer race: close() calls stopReadingLoop().join(1000);
  *   if the read thread is blocked in bulkTransfer, join times out and teardown
  *   proceeds while the call is still mid-flight. Android unsticks pending transfers
@@ -316,6 +315,13 @@ class UsbDeviceWrapper(
     fun read(
         buffer: ByteArray,
         timeout: Int = 1000,
+    ): Int = readRange(buffer, 0, buffer.size, timeout)
+
+    private fun readRange(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        timeout: Int,
     ): Int {
         val conn =
             connection ?: run {
@@ -330,7 +336,7 @@ class UsbDeviceWrapper(
             }
 
         return try {
-            val result = conn.bulkTransfer(endpoint, buffer, buffer.size, timeout)
+            val result = conn.bulkTransfer(endpoint, buffer, offset, length, timeout)
             if (result >= 0) {
                 bytesReceived.addAndGet(result.toLong())
                 receiveCount.incrementAndGet()
@@ -445,8 +451,14 @@ class UsbDeviceWrapper(
             // or fully consume bytes before the next AUDIO_DATA arrives on this thread.
             var audioBuffer = ByteArray(16 * 1024)
 
-            // Pre-allocate chunk buffer for non-video message reads (audio, commands, etc.)
-            val chunkBuffer = ByteArray(16384)
+            // Carry-over reader preserves any excess bytes returned past header.length on
+            // non-video bulk transfers (e.g. 512B-aligned payloads rolling into the next header).
+            val streamReader =
+                UsbCarryOverReader(
+                    chunkSize = UsbCarryOverReader.DEFAULT_CHUNK_SIZE,
+                    isActive = { _isReadingLoopActive.get() },
+                    bulkRead = ::readRange,
+                )
 
             // Timeout detection: two separate checks —
             // 1. Initial response: adapter MUST respond to Open within INITIAL_RESPONSE_TIMEOUT_MS.
@@ -459,8 +471,8 @@ class UsbDeviceWrapper(
 
             try {
                 while (_isReadingLoopActive.get() && _isOpened.get()) {
-                    // Read header
-                    val headerResult = read(headerBuffer, timeout)
+                    // Read header (draining any carried-over bytes before touching USB)
+                    val headerResult = streamReader.readHeader(headerBuffer, timeout)
                     if (headerResult != 16) {
                         if (_isReadingLoopActive.get()) {
                             if (headerResult == -1) {
@@ -556,43 +568,25 @@ class UsbDeviceWrapper(
                         header.type == com.carlink.protocol.MessageType.VIDEO_DATA &&
                             videoProcessor != null
                     if (isMainVideo && header.length > 0) {
-                        val conn = connection
-                        val endpoint = inEndpoint
-                        if (conn != null && endpoint != null) {
+                        if (connection != null && inEndpoint != null) {
                             try {
                                 // Reuse pre-allocated buffer; grow only if needed (rare)
                                 if (videoBuffer.size < header.length) {
                                     videoBuffer = ByteArray(maxOf(header.length, videoBuffer.size * 2))
                                 }
-                                var totalRead = 0
-                                var readAttempts = 0
-                                var lastChunkResult = 0
-
-                                while (totalRead < header.length && _isReadingLoopActive.get()) {
-                                    val remaining = header.length - totalRead
-                                    val chunkSize = minOf(remaining, 16384)
-                                    readAttempts++
-                                    val chunkRead =
-                                        conn.bulkTransfer(
-                                            endpoint,
-                                            videoBuffer,
-                                            totalRead,
-                                            chunkSize,
-                                            timeout,
-                                        )
-                                    lastChunkResult = chunkRead
-                                    if (chunkRead > 0) {
-                                        totalRead += chunkRead
-                                        bytesReceived.addAndGet(chunkRead.toLong())
-                                        receiveCount.incrementAndGet()
-                                    } else if (chunkRead <= 0) {
-                                        logDebug(
-                                            "[VIDEO_READ] Read failed: attempts=$readAttempts, " +
-                                                "got=$totalRead/${header.length}, lastResult=$chunkRead",
-                                            tag = Logger.Tags.VIDEO_USB,
-                                        )
-                                        break
-                                    }
+                                val readResult =
+                                    streamReader.readVideoPayloadDirect(
+                                        dest = videoBuffer,
+                                        length = header.length,
+                                        timeoutMs = timeout,
+                                    )
+                                val totalRead = readResult.totalRead
+                                if (totalRead < header.length) {
+                                    logDebug(
+                                        "[VIDEO_READ] Read failed: attempts=${readResult.readAttempts}, " +
+                                            "got=$totalRead/${header.length}, lastResult=${readResult.lastChunkResult}",
+                                        tag = Logger.Tags.VIDEO_USB,
+                                    )
                                 }
 
                                 // Extract source PTS from video header (offset 12) if we have enough data
@@ -612,7 +606,7 @@ class UsbDeviceWrapper(
                                 } else {
                                     logDebug(
                                         "[VIDEO_READ] Partial frame dropped: got=$totalRead/${header.length} " +
-                                            "attempts=$readAttempts, lastResult=$lastChunkResult",
+                                            "attempts=${readResult.readAttempts}, lastResult=${readResult.lastChunkResult}",
                                         tag = Logger.Tags.VIDEO_USB,
                                     )
                                 }
@@ -629,12 +623,8 @@ class UsbDeviceWrapper(
 
                     // Read payload for non-video messages (audio, commands, media metadata, etc.)
                     // For AUDIO_DATA: reuse pre-allocated audioBuffer to avoid per-packet allocation.
-                    // CHUNK OVER-READ HAZARD: read(chunkBuffer, timeout) may deliver more bytes
-                    // than (header.length - totalRead). The minOf() below clamps the COPY to
-                    // exactly header.length, but the untranscribed tail of chunkBuffer is
-                    // overwritten on the next iteration. If a single USB transaction ever
-                    // delivers more than one message's worth (rare but possible), the next
-                    // header is lost and the loop desyncs. Latent today.
+                    // Any excess bytes returned past header.length stay buffered in streamReader
+                    // and are served first to the next header/payload read.
                     val isAudio = header.type == com.carlink.protocol.MessageType.AUDIO_DATA
                     var dataLength = 0
                     val payload: ByteArray? =
@@ -649,17 +639,18 @@ class UsbDeviceWrapper(
                                 } else {
                                     ByteArray(header.length)
                                 }
-                            var totalRead = 0
-                            while (totalRead < header.length && _isReadingLoopActive.get()) {
-                                val chunkRead = read(chunkBuffer, timeout)
-                                if (chunkRead > 0) {
-                                    val bytesToCopy = minOf(chunkRead, header.length - totalRead)
-                                    System.arraycopy(chunkBuffer, 0, payloadBuffer, totalRead, bytesToCopy)
-                                    totalRead += bytesToCopy
-                                } else if (chunkRead == -1) {
-                                    // Timeout
-                                    break
-                                }
+                            val totalRead =
+                                streamReader.readNonVideoPayload(
+                                    dest = payloadBuffer,
+                                    length = header.length,
+                                    timeoutMs = timeout,
+                                )
+                            if (streamReader.bufferedBytes > 0) {
+                                logDebug(
+                                    "[USB_CARRY] Preserved ${streamReader.bufferedBytes}B tail after " +
+                                        "type=0x${header.type.id.toString(16)} (${header.length}B)",
+                                    tag = Logger.Tags.USB,
+                                )
                             }
                             if (totalRead == header.length) {
                                 dataLength = totalRead

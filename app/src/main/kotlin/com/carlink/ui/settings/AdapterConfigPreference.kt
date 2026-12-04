@@ -40,6 +40,74 @@ enum class WiFiBandConfig(
     }
 }
 
+/**
+ * Wi-Fi channel selection helpers for CPC200-CCPA adapters.
+ *
+ * `0` ([DEFAULT_CHANNEL]) omits `WiFiChannel` from BoxSettings so the adapter keeps
+ * its own firmware-persisted channel (labeled "Default" in Settings). Explicit channel
+ * numbers are filtered to non-DFS 5 GHz channels or clean non-overlapping 2.4 GHz
+ * channels supported by the adapter's reported `ChannelList`.
+ */
+object WiFiChannelConfig {
+    const val DEFAULT_CHANNEL: Int = 0
+
+    val DEFAULT_5GHZ_CHANNELS: List<Int> = listOf(36, 40, 44, 149, 157, 161)
+    val DEFAULT_24GHZ_CHANNELS: List<Int> = listOf(1, 6)
+
+    // Non-DFS 5 GHz channels only (UNII-1 36-48, UNII-3 149-165); DFS 52-144 excluded
+    // because radar triggers force immediate wireless projection drops.
+    private val SAFE_5GHZ_NON_DFS: Set<Int> = setOf(36, 40, 44, 48, 149, 153, 157, 161, 165)
+    private val CLEAN_24GHZ_CHANNELS: Set<Int> = setOf(1, 6, 11)
+    private val CHANNEL_SPLIT_REGEX = Regex("[,\\s\\[\\]]+")
+
+    fun parseChannelList(raw: String?): List<Int> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw
+            .split(CHANNEL_SPLIT_REGEX)
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it > 0 }
+            .distinct()
+            .sorted()
+    }
+
+    fun isCompatibleWithBand(
+        channel: Int,
+        band: WiFiBandConfig,
+    ): Boolean =
+        when {
+            channel == DEFAULT_CHANNEL -> true
+            band == WiFiBandConfig.BAND_5GHZ -> channel >= 36
+            else -> channel in 1..14
+        }
+
+    fun optionsForBand(
+        band: WiFiBandConfig,
+        reportedChannels: List<Int>,
+    ): List<Int> {
+        val bandChannels =
+            when (band) {
+                WiFiBandConfig.BAND_5GHZ -> {
+                    val safeReported = reportedChannels.filter { it in SAFE_5GHZ_NON_DFS }.distinct().sorted()
+                    safeReported.ifEmpty { DEFAULT_5GHZ_CHANNELS }
+                }
+
+                WiFiBandConfig.BAND_24GHZ -> {
+                    val cleanReported = reportedChannels.filter { it in CLEAN_24GHZ_CHANNELS }.distinct().sorted()
+                    val fallbackReported =
+                        if (cleanReported.isNotEmpty()) {
+                            cleanReported
+                        } else {
+                            reportedChannels.filter { it in 1..13 }.distinct().sorted()
+                        }
+                    fallbackReported.ifEmpty { DEFAULT_24GHZ_CHANNELS }
+                }
+            }
+        return listOf(DEFAULT_CHANNEL) + bandChannels
+    }
+
+    fun labelFor(channel: Int): String = if (channel == DEFAULT_CHANNEL) "Default" else channel.toString()
+}
+
 enum class CallQualityConfig(
     val value: Int,
 ) {
@@ -247,10 +315,41 @@ class AdapterConfigPreference private constructor(
     }
 
     suspend fun setWifiBand(config: WiFiBandConfig) {
-        syncCache.edit().putInt(SYNC_CACHE_KEY_WIFI_BAND, config.commandCode).apply()
+        val editor = syncCache.edit().putInt(SYNC_CACHE_KEY_WIFI_BAND, config.commandCode)
+        val currentChannel = getWifiChannelSync()
+        val resetIncompatibleChannel =
+            currentChannel != WiFiChannelConfig.DEFAULT_CHANNEL &&
+                !WiFiChannelConfig.isCompatibleWithBand(currentChannel, config)
+        if (resetIncompatibleChannel) {
+            editor.putInt(SYNC_CACHE_KEY_WIFI_CHANNEL, WiFiChannelConfig.DEFAULT_CHANNEL)
+        }
+        editor.apply()
         addPendingChange(ConfigKey.WIFI_BAND)
+        if (resetIncompatibleChannel) {
+            addPendingChange(ConfigKey.WIFI_CHANNEL)
+        }
         emitUpdate()
-        logInfo("WiFi band preference saved: $config", tag = "AdapterConfig")
+        logInfo(
+            "WiFi band preference saved: $config" +
+                if (resetIncompatibleChannel) " (reset incompatible channel $currentChannel to Default)" else "",
+            tag = "AdapterConfig",
+        )
+    }
+
+    fun getWifiChannelSync(): Int {
+        val saved = syncCache.getInt(SYNC_CACHE_KEY_WIFI_CHANNEL, WiFiChannelConfig.DEFAULT_CHANNEL)
+        return if (saved > 0) saved else WiFiChannelConfig.DEFAULT_CHANNEL
+    }
+
+    suspend fun setWifiChannel(channel: Int) {
+        val sanitized = if (channel > 0) channel else WiFiChannelConfig.DEFAULT_CHANNEL
+        syncCache.edit().putInt(SYNC_CACHE_KEY_WIFI_CHANNEL, sanitized).apply()
+        addPendingChange(ConfigKey.WIFI_CHANNEL)
+        emitUpdate()
+        logInfo(
+            "WiFi channel preference saved: ${WiFiChannelConfig.labelFor(sanitized)}",
+            tag = "AdapterConfig",
+        )
     }
 
     fun getCallQualitySync(): CallQualityConfig {
@@ -426,6 +525,7 @@ class AdapterConfigPreference private constructor(
         val audioTransferMode: Boolean,
         val micSource: MicSourceConfig,
         val wifiBand: WiFiBandConfig,
+        val wifiChannel: Int = WiFiChannelConfig.DEFAULT_CHANNEL,
         val callQuality: CallQualityConfig,
         val mediaDelay: MediaDelayConfig,
         val videoResolution: VideoResolutionConfig,
@@ -466,6 +566,7 @@ class AdapterConfigPreference private constructor(
             audioTransferMode = getAudioSourceSync() == AudioSourceConfig.BLUETOOTH,
             micSource = getMicSourceSync(),
             wifiBand = getWifiBandSync(),
+            wifiChannel = getWifiChannelSync(),
             callQuality = getCallQualitySync(),
             mediaDelay = getMediaDelaySync(),
             videoResolution = getVideoResolutionSync(),
@@ -564,6 +665,7 @@ class AdapterConfigPreference private constructor(
         private const val SYNC_CACHE_KEY_AUDIO_BLUETOOTH = "audio_source_bluetooth"
         private const val SYNC_CACHE_KEY_MIC_SOURCE = "mic_source"
         private const val SYNC_CACHE_KEY_WIFI_BAND = "wifi_band"
+        private const val SYNC_CACHE_KEY_WIFI_CHANNEL = "relay_wifi_channel"
         private const val SYNC_CACHE_KEY_CALL_QUALITY = "call_quality"
         private const val SYNC_CACHE_KEY_MEDIA_DELAY = "media_delay"
         private const val SYNC_CACHE_KEY_VIDEO_RESOLUTION = "video_resolution"
@@ -587,6 +689,7 @@ class AdapterConfigPreference private constructor(
             const val AUDIO_SOURCE = "audio_source"
             const val MIC_SOURCE = "mic_source"
             const val WIFI_BAND = "wifi_band"
+            const val WIFI_CHANNEL = "wifi_channel"
             const val CALL_QUALITY = "call_quality"
             const val MEDIA_DELAY = "media_delay"
             const val VIDEO_RESOLUTION = "video_resolution"

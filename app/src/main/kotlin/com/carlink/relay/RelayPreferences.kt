@@ -129,6 +129,8 @@ data class RelaySettings(
     val lastKnownBoxMfd: String = "",
     val lastKnownAdapterBtName: String = "",
     val lastKnownAdapterWifiName: String = "",
+    val lastKnownChannelList: String = "",
+    val lastKnownWifiChannel: Int = 0,
     val driverProfileRevision: Int = 0,
     /** Learned FYT com.syu.ms headlight binding (-1 = use default MODULE_MAIN U_LAMPLET=4). */
     val syuHeadlightModule: Int = -1,
@@ -209,6 +211,8 @@ class RelayPreferences private constructor(
             lastKnownBoxMfd = prefs.getString(KEY_LAST_BOX_MFD, "") ?: "",
             lastKnownAdapterBtName = prefs.getString(KEY_LAST_BT_NAME, "") ?: "",
             lastKnownAdapterWifiName = prefs.getString(KEY_LAST_WIFI_NAME, "") ?: "",
+            lastKnownChannelList = prefs.getString(KEY_LAST_CHANNEL_LIST, "") ?: "",
+            lastKnownWifiChannel = prefs.getInt(KEY_LAST_WIFI_CHANNEL, 0).coerceAtLeast(0),
             driverProfileRevision = prefs.getInt(KEY_DRIVER_REV, 0),
             syuHeadlightModule = prefs.getInt(KEY_SYU_ILL_MODULE, -1),
             syuHeadlightCode = prefs.getInt(KEY_SYU_ILL_CODE, -1),
@@ -328,6 +332,8 @@ class RelayPreferences private constructor(
         mfd: String? = null,
         btName: String? = null,
         wifiName: String? = null,
+        channelList: String? = null,
+        wifiChannel: Int? = null,
     ) {
         var changed = false
         val editor = prefs.edit()
@@ -349,6 +355,14 @@ class RelayPreferences private constructor(
         }
         if (!wifiName.isNullOrBlank()) {
             editor.putString(KEY_LAST_WIFI_NAME, wifiName.trim())
+            changed = true
+        }
+        if (!channelList.isNullOrBlank()) {
+            editor.putString(KEY_LAST_CHANNEL_LIST, channelList.trim())
+            changed = true
+        }
+        if (wifiChannel != null && wifiChannel > 0) {
+            editor.putInt(KEY_LAST_WIFI_CHANNEL, wifiChannel)
             changed = true
         }
         if (changed) {
@@ -523,6 +537,8 @@ class RelayPreferences private constructor(
         private const val KEY_LAST_BOX_MFD = "last_box_mfd"
         private const val KEY_LAST_BT_NAME = "last_bt_name"
         private const val KEY_LAST_WIFI_NAME = "last_wifi_name"
+        private const val KEY_LAST_CHANNEL_LIST = "last_channel_list"
+        private const val KEY_LAST_WIFI_CHANNEL = "last_wifi_channel"
         private const val KEY_LAST_LAT = "last_gps_lat"
         private const val KEY_LAST_LON = "last_gps_lon"
         private const val KEY_DRIVER_REV = "driver_rev"

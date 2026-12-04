@@ -22,6 +22,10 @@ data class SessionSnapshot(
     val statusText: String,
     /** The WiFi/BT name the adapter advertises — what the dashboard tells the user to connect to. */
     val adapterName: String,
+    /** Live Wi-Fi channel reported by the adapter (0 = not yet reported). */
+    val reportedWifiChannel: Int = 0,
+    /** Raw comma-separated ChannelList reported by the adapter ("" = not yet reported). */
+    val reportedChannelList: String = "",
 ) {
     val isAdapterConnected: Boolean
         get() = state != CarlinkManager.State.DISCONNECTED
@@ -50,6 +54,8 @@ data class SessionSnapshot(
                 connectedBtMac = manager.connectedBtMac,
                 statusText = manager.statusText,
                 adapterName = manager.adapterName,
+                reportedWifiChannel = manager.reportedWifiChannel,
+                reportedChannelList = manager.reportedChannelList,
             )
     }
 }

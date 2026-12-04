@@ -103,6 +103,14 @@ class CarlinkManager(
     @Volatile var reportedWifiName: String = ""
         private set
 
+    /** Live Wi-Fi channel reported by the adapter in BoxSettings #1 (0 = not yet reported). */
+    @Volatile var reportedWifiChannel: Int = 0
+        private set
+
+    /** Raw comma-separated ChannelList reported by the adapter in BoxSettings #1 ("" = unknown). */
+    @Volatile var reportedChannelList: String = ""
+        private set
+
     @Volatile private var hasTriedAutoRebootRecovery: Boolean = false
 
     @Volatile private var lastVoiceTriggerMs: Long = 0L
@@ -1097,6 +1105,7 @@ class CarlinkManager(
                         WiFiBandConfig.BAND_5GHZ -> "5ghz"
                         WiFiBandConfig.BAND_24GHZ -> "24ghz"
                     },
+                wifiChannel = userConfig.wifiChannel,
                 callQuality = userConfig.callQuality.value,
                 fps = userConfig.fps.fps,
                 mediaDelay = userConfig.mediaDelay.delayMs,
@@ -2329,25 +2338,45 @@ class CarlinkManager(
                     if (resolvedWifi.isNotEmpty()) {
                         reportedWifiName = resolvedWifi
                     }
+                    // Adapter capabilities
+                    val hiCar = message.json.optInt("HiCar", -1).takeIf { it >= 0 }
+                    val supportFeatures = message.json.optString("supportFeatures", "").ifEmpty { null }
+                    val channelList =
+                        message.json
+                            .optString("ChannelList", "")
+                            .trim()
+                            .ifEmpty { null }
+                    val boxWifiChannel =
+                        message.json.optInt("WiFiChannel", -1).takeIf { it > 0 }
+                            ?: message.json
+                                .optString("WiFiChannel", "")
+                                .trim()
+                                .toIntOrNull()
+                                ?.takeIf { it > 0 }
+                    if (channelList != null) {
+                        reportedChannelList = channelList
+                    }
+                    if (boxWifiChannel != null) {
+                        reportedWifiChannel = boxWifiChannel
+                    }
                     com.carlink.relay.RelayPreferences.getInstance(context).cacheAdapterIdentity(
                         firmware = reportedVer,
                         boxType = boxType,
                         mfd = mfd,
                         btName = jsonBt,
                         wifiName = resolvedWifi,
+                        channelList = channelList,
+                        wifiChannel = boxWifiChannel,
                     )
                     healCachedWifiNameIfPeerName(pairedNames)
 
                     callback?.onDeviceListChanged(_deviceList)
                     notifyDeviceListeners()
-                    // Adapter capabilities
-                    val hiCar = message.json.optInt("HiCar", -1).takeIf { it >= 0 }
-                    val supportFeatures = message.json.optString("supportFeatures", "").ifEmpty { null }
-                    val channelList = message.json.optString("ChannelList", "").ifEmpty { null }
                     logInfo(
                         "[DEVICE] Paired devices: ${_deviceList.size}" +
                             (if (hiCar != null) ", HiCar=$hiCar" else "") +
                             (if (supportFeatures != null) ", features=$supportFeatures" else "") +
+                            (if (boxWifiChannel != null) ", wifiCh=$boxWifiChannel" else "") +
                             (if (channelList != null) ", channels=$channelList" else ""),
                         tag = Logger.Tags.ADAPTR,
                     )

@@ -8,9 +8,17 @@ import com.carlink.media.MediaSessionManager
 import com.carlink.protocol.AdapterConfig
 import com.carlink.protocol.CommandMapping
 import com.carlink.protocol.FileAddress
+import com.carlink.protocol.HEADER_SIZE
+import com.carlink.protocol.MessageParser
 import com.carlink.protocol.MessageSerializer
+import com.carlink.protocol.MessageType
 import com.carlink.protocol.PhoneType
+import com.carlink.ui.settings.AdapterConfigPreference
+import com.carlink.ui.settings.WiFiBandConfig
+import com.carlink.ui.settings.WiFiChannelConfig
 import com.carlink.util.LogCallback
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -370,4 +378,97 @@ class RelayCoreBehaviorTest {
         assertFalse(RelayAutomation.triggerVoiceAssistant(context, fromSystemAssist = true))
         prefs.resetAllToDefaults()
     }
+
+    @Test
+    fun wifiChannelOptionsFilterBoxChannelListAndExcludeDfs() {
+        val reported = WiFiChannelConfig.parseChannelList("1,2,3,4,5,6,7,36,40,44,52,100,149,157,161")
+        assertEquals(
+            listOf(0, 36, 40, 44, 149, 157, 161),
+            WiFiChannelConfig.optionsForBand(WiFiBandConfig.BAND_5GHZ, reported),
+        )
+        assertEquals(
+            listOf(0, 1, 6),
+            WiFiChannelConfig.optionsForBand(WiFiBandConfig.BAND_24GHZ, reported),
+        )
+        assertEquals("Default", WiFiChannelConfig.labelFor(WiFiChannelConfig.DEFAULT_CHANNEL))
+        assertEquals("149", WiFiChannelConfig.labelFor(149))
+
+        // Offline fallback when box has not reported ChannelList yet
+        assertEquals(
+            listOf(0, 36, 40, 44, 149, 157, 161),
+            WiFiChannelConfig.optionsForBand(WiFiBandConfig.BAND_5GHZ, emptyList()),
+        )
+        assertEquals(
+            listOf(0, 1, 6),
+            WiFiChannelConfig.optionsForBand(WiFiBandConfig.BAND_24GHZ, emptyList()),
+        )
+    }
+
+    @Test
+    fun boxSettingsOmitsWifiChannelOnDefaultAndGuardsBandMismatch() {
+        fun parseBoxSettingsJson(frame: ByteArray): JSONObject {
+            val header = MessageParser.parseHeader(frame.copyOfRange(0, HEADER_SIZE))
+            assertEquals(MessageType.BOX_SETTINGS, header.type)
+            val jsonStr = String(frame, HEADER_SIZE, header.length, Charsets.US_ASCII)
+            return JSONObject(jsonStr)
+        }
+
+        // Default (0) omits WiFiChannel so adapter keeps its own channel
+        val defaultJson = parseBoxSettingsJson(MessageSerializer.serializeBoxSettings(AdapterConfig(wifiType = "5ghz", wifiChannel = 0)))
+        assertFalse("Default should omit WiFiChannel", defaultJson.has("WiFiChannel"))
+
+        // Explicit 5 GHz channel 149 is emitted
+        val ch149Json = parseBoxSettingsJson(MessageSerializer.serializeBoxSettings(AdapterConfig(wifiType = "5ghz", wifiChannel = 149)))
+        assertEquals(149, ch149Json.getInt("WiFiChannel"))
+
+        // Explicit 2.4 GHz channel 6 is emitted
+        val ch6Json = parseBoxSettingsJson(MessageSerializer.serializeBoxSettings(AdapterConfig(wifiType = "24ghz", wifiChannel = 6)))
+        assertEquals(6, ch6Json.getInt("WiFiChannel"))
+
+        // Band mismatch guard: 2.4 GHz with a 5 GHz channel (36) must NOT emit WiFiChannel
+        val mismatchJson = parseBoxSettingsJson(MessageSerializer.serializeBoxSettings(AdapterConfig(wifiType = "24ghz", wifiChannel = 36)))
+        assertFalse("2.4 GHz must not send 5 GHz WiFiChannel", mismatchJson.has("WiFiChannel"))
+
+        // Band switch + explicit channel in MINIMAL_PLUS_CHANGES sends BoxSettings AFTER WIFI_5G
+        val frames =
+            MessageSerializer.generateInitSequence(
+                config = AdapterConfig(wifiType = "5ghz", wifiChannel = 157),
+                initMode = "MINIMAL_PLUS_CHANGES",
+                pendingChanges = setOf(MessageSerializer.ConfigKey.WIFI_BAND, MessageSerializer.ConfigKey.WIFI_CHANNEL),
+            )
+        val wifi5gIdx = frames.indexOfFirst { it.contentEquals(MessageSerializer.serializeCommand(CommandMapping.WIFI_5G)) }
+        val lastBoxSettingsIdx =
+            frames.indexOfLast {
+                it.size >= HEADER_SIZE && MessageParser.parseHeader(it.copyOfRange(0, HEADER_SIZE)).type == MessageType.BOX_SETTINGS
+            }
+        val wifiEnableIdx = frames.indexOfLast { it.contentEquals(MessageSerializer.serializeCommand(CommandMapping.WIFI_ENABLE)) }
+        assertTrue("WIFI_5G should be present", wifi5gIdx >= 0)
+        assertTrue("BoxSettings should be resent after WIFI_5G", lastBoxSettingsIdx > wifi5gIdx)
+        assertEquals("WIFI_ENABLE must stay last", frames.lastIndex, wifiEnableIdx)
+    }
+
+    @Test
+    fun adapterConfigPreferenceResetsIncompatibleChannelOnBandSwitch() =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val adapterPref = AdapterConfigPreference.getInstance(context)
+            adapterPref.resetToDefaults()
+
+            assertEquals(WiFiChannelConfig.DEFAULT_CHANNEL, adapterPref.getWifiChannelSync())
+            adapterPref.setWifiBand(WiFiBandConfig.BAND_5GHZ)
+            adapterPref.setWifiChannel(149)
+            assertEquals(149, adapterPref.getWifiChannelSync())
+
+            // Switching to 2.4 GHz automatically resets incompatible 5 GHz channel back to Default (0)
+            adapterPref.setWifiBand(WiFiBandConfig.BAND_24GHZ)
+            assertEquals(WiFiBandConfig.BAND_24GHZ, adapterPref.getWifiBandSync())
+            assertEquals(WiFiChannelConfig.DEFAULT_CHANNEL, adapterPref.getWifiChannelSync())
+
+            adapterPref.setWifiChannel(6)
+            assertEquals(6, adapterPref.getWifiChannelSync())
+            adapterPref.setWifiBand(WiFiBandConfig.BAND_5GHZ)
+            assertEquals(WiFiChannelConfig.DEFAULT_CHANNEL, adapterPref.getWifiChannelSync())
+
+            adapterPref.resetToDefaults()
+        }
 }

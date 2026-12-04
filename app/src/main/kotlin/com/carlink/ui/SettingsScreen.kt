@@ -130,6 +130,7 @@ import com.carlink.ui.settings.MediaDelayConfig
 import com.carlink.ui.settings.MicSourceConfig
 import com.carlink.ui.settings.SessionSnapshot
 import com.carlink.ui.settings.WiFiBandConfig
+import com.carlink.ui.settings.WiFiChannelConfig
 import com.carlink.ui.settings.rememberSessionSnapshot
 import kotlinx.coroutines.launch
 
@@ -1256,6 +1257,7 @@ private fun RelaySplitSettingsView(
     val scope = rememberCoroutineScope()
     val nightState by nightModeMonitor.signalState.collectAsState()
     val headlightScanState by nightModeMonitor.headlightScanState.collectAsState()
+    val sessionSnapshot by rememberSessionSnapshot(carlinkManager)
 
     var selectedCategory by remember { mutableStateOf(SettingsCategory.DISPLAY) }
     var userConfig by remember { mutableStateOf(adapterPrefs.getUserConfigSync()) }
@@ -1995,6 +1997,73 @@ private fun RelaySplitSettingsView(
                                 }
                             },
                         )
+                    }
+
+                    item(key = "wifi_channel") {
+                        val rawChannels =
+                            sessionSnapshot.reportedChannelList.ifBlank { relaySettings.lastKnownChannelList }
+                        val channelOptions =
+                            WiFiChannelConfig.optionsForBand(
+                                band = userConfig.wifiBand,
+                                reportedChannels = WiFiChannelConfig.parseChannelList(rawChannels),
+                            )
+                        val selectedChannel =
+                            if (userConfig.wifiChannel in channelOptions) {
+                                userConfig.wifiChannel
+                            } else {
+                                WiFiChannelConfig.DEFAULT_CHANNEL
+                            }
+                        val liveChannel =
+                            if (sessionSnapshot.reportedWifiChannel > 0) {
+                                sessionSnapshot.reportedWifiChannel
+                            } else {
+                                relaySettings.lastKnownWifiChannel
+                            }
+                        val channelSub =
+                            when {
+                                liveChannel > 0 && selectedChannel == WiFiChannelConfig.DEFAULT_CHANNEL ->
+                                    "Active on box: Ch $liveChannel  •  Default keeps box setting"
+
+                                liveChannel > 0 && selectedChannel == liveChannel ->
+                                    "Active on box: Ch $liveChannel"
+
+                                liveChannel > 0 ->
+                                    "Active on box: Ch $liveChannel  •  Reconnect to apply Ch $selectedChannel"
+
+                                userConfig.wifiBand == WiFiBandConfig.BAND_5GHZ ->
+                                    "Default keeps box setting  •  149–161 recommended"
+
+                                else ->
+                                    "Default keeps box setting  •  1 or 6 recommended"
+                            }
+                        CenteredCardContainer {
+                            Text(
+                                text = "WI-FI CHANNEL",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                letterSpacing = 1.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = channelSub,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            CenteredPillRow(
+                                options = channelOptions.map { ch -> ch to WiFiChannelConfig.labelFor(ch) },
+                                selected = selectedChannel,
+                                onSelect = { ch ->
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    scope.launch {
+                                        adapterPrefs.setWifiChannel(ch)
+                                        reloadAdapterConfig()
+                                        needsSessionReinit = true
+                                    }
+                                },
+                            )
+                        }
                     }
 
                     item(key = "adapter_name") {

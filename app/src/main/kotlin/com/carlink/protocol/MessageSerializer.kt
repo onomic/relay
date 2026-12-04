@@ -433,10 +433,21 @@ object MessageSerializer {
                 // AirPlay AudioStream input buffer is hardcoded 640B (16kHz × 20ms × 2B), so 24kHz
                 // mic frames (960B) get dropped entirely. The vestigial CallQualityConfig surface
                 // in AdapterConfigPreference.kt is kept only for round-trip safety on upgrades.
-                // 5GHz channel 36. "WiFiChannel" exact spelling (capital W, capital C)
+                // Optional WiFiChannel override. "WiFiChannel" exact spelling (capital W, capital C)
                 // confirmed by adapter boxInfo echo (cpc200_20260420_063747.log:539).
                 // Firmware internal "BrandWifiChannel" is a different field.
-                put("WiFiChannel", 36)
+                // When wifiChannel == 0 ("Default"), omit WiFiChannel so the adapter retains its
+                // persisted channel and never overrides a 2.4 GHz band selection back to 5 GHz ch 36.
+                val validWifiChannel =
+                    when {
+                        config.wifiChannel <= 0 -> null
+                        config.wifiType == "5ghz" && config.wifiChannel >= 36 -> config.wifiChannel
+                        config.wifiType != "5ghz" && config.wifiChannel in 1..14 -> config.wifiChannel
+                        else -> null
+                    }
+                if (validWifiChannel != null) {
+                    put("WiFiChannel", validWifiChannel)
+                }
                 // DashboardInfo bitmask: bit 0=MediaPlayer, bit 1=LocationEngine, bit 2=RouteGuidance
                 // 7 = all engines enabled. Adapter forwards all data; app decides what to use.
                 put("DashboardInfo", 7)
@@ -529,6 +540,7 @@ object MessageSerializer {
         const val AUDIO_SOURCE = "audio_source"
         const val MIC_SOURCE = "mic_source"
         const val WIFI_BAND = "wifi_band"
+        const val WIFI_CHANNEL = "wifi_channel"
         const val CALL_QUALITY = "call_quality"
         const val MEDIA_DELAY = "media_delay"
         const val HAND_DRIVE = "hand_drive_mode"
@@ -702,6 +714,15 @@ object MessageSerializer {
                             CommandMapping.WIFI_24G
                         }
                     messages.add(serializeCommand(command))
+                    if (config.wifiChannel > 0) {
+                        // Re-send BoxSettings AFTER the band switch so an explicit WiFiChannel
+                        // lands on top of the new band (matching addFullSettings ordering).
+                        needsBoxSettingsResend = true
+                    }
+                }
+
+                ConfigKey.WIFI_CHANNEL -> {
+                    // Already included in generateInitSequence()'s minimal BoxSettings frame.
                 }
 
                 ConfigKey.MEDIA_DELAY,

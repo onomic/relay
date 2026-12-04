@@ -565,6 +565,8 @@ data class AdapterConfig(
     /** Sample rate for media audio (48000 Hz). Controls mediaSound in BoxSettings. */
     val sampleRate: Int = 48000,
     val wifiType: String = "5ghz",
+    /** Wi-Fi channel override in BoxSettings JSON: 0 = Default (omit WiFiChannel so box keeps its own channel). */
+    val wifiChannel: Int = 0,
     val micType: String = "os",
     /** Call quality: 0=normal, 1=clear, 2=HD. Sent in BoxSettings. */
     val callQuality: Int = 2,
